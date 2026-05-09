@@ -1,0 +1,6 @@
+[submodule "gitmodules/gsplat"]
+	path = gitmodules/gsplat
+	url = https://github.com/nerfstudio-project/gsplat
+[submodule "gitmodules/torch-scatter"]
+	path = gitmodules/torch-scatter
+	url = https://github.com/rusty1s/pytorch_scatter

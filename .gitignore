@@ -187,8 +187,10 @@ results*
 
 src/loss/depth_anything/*
 
-.vscode/
+.claude/
 .gradio/
+.logs/
+.vscode/
 note.txt
 anysplat_ckpt*
 input_images_*
