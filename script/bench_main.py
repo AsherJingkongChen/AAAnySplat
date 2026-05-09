@@ -34,7 +34,7 @@ SPLIT = "splits/nvs_test.txt"
 RGB_SUBDIR = Path("dslr/resized_undistorted_images")
 SCRIPT_ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = SCRIPT_ROOT / ".logs/benchmark"
-DEFAULT_SWEEP = tuple(8 * i for i in range(1, 10))
+DEFAULT_SWEEP = tuple(8 * i for i in range(1, 9))
 
 
 def parse_args() -> argparse.Namespace:
