@@ -21,8 +21,8 @@ _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
 
 # AVGGT (arXiv 2512.02541): G2F (Sec 4.2) + SGA-base (Sec 4.3, Tab 14).
-AVGGT_T_EARLY = 9                # Sec 4.2 Fig 4
-AVGGT_SGA_FACTOR = 4             # Sec 5.4 universal-stable, sparse-to-mid
+AVGGT_T_EARLY = 9                # paper Sec 4.2 Fig 4
+AVGGT_SGA_FACTOR = 2             # ScanNet++ DSLR sweep sweet spot for AnySplat downstream
 AVGGT_FIRST_FRAME_KEEP = True    # Tab 14
 _AVGGT_SGA_STRIDES: Dict[int, Tuple[int, int]] = {  # Sec 4.3
     1: (1, 1), 2: (1, 2), 4: (2, 2), 6: (2, 3), 9: (3, 3),
