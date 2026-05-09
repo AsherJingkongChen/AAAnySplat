@@ -20,6 +20,38 @@ logger = logging.getLogger(__name__)
 _RESNET_MEAN = [0.485, 0.456, 0.406]
 _RESNET_STD = [0.229, 0.224, 0.225]
 
+# AVGGT (arXiv 2512.02541): G2F (Sec 4.2) + SGA-base (Sec 4.3, Tab 14).
+AVGGT_T_EARLY = 9                # Sec 4.2 Fig 4
+AVGGT_SGA_FACTOR = 4             # Sec 5.4 universal-stable, sparse-to-mid
+AVGGT_FIRST_FRAME_KEEP = True    # Tab 14
+_AVGGT_SGA_STRIDES: Dict[int, Tuple[int, int]] = {  # Sec 4.3
+    1: (1, 1), 2: (1, 2), 4: (2, 2), 6: (2, 3), 9: (3, 3),
+}
+
+
+def _avggt_build_keep_indices(
+    num_frames: int,
+    n_h: int,
+    n_w: int,
+    patch_start_idx: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """SGA-base K/V keep indices in (B, S*P) layout."""
+    s_h, s_w = _AVGGT_SGA_STRIDES[AVGGT_SGA_FACTOR]
+    L = patch_start_idx + n_h * n_w
+    special = torch.arange(patch_start_idx, device=device)
+    patch_sub = torch.tensor(
+        [i * n_w + j for i in range(0, n_h, s_h) for j in range(0, n_w, s_w)],
+        dtype=torch.long, device=device,
+    ) + patch_start_idx
+    patch_full = torch.arange(patch_start_idx, L, device=device)
+    chunks: List[torch.Tensor] = []
+    for n in range(num_frames):
+        chunks.append(special + n * L)
+        keep = patch_full if (n == 0 and AVGGT_FIRST_FRAME_KEEP) else patch_sub
+        chunks.append(keep + n * L)
+    return torch.cat(chunks)
+
 
 class Aggregator(nn.Module):
     """
@@ -142,6 +174,9 @@ class Aggregator(nn.Module):
                 torch.FloatTensor(value).view(1, 1, 3, 1, 1),
                 persistent=False,
             )
+
+        # SGA cache keyed (S, n_h, n_w, device). Transient.
+        self._avggt_sga_keep_cache: Dict[Tuple[int, int, int, str], torch.Tensor] = {}
     
     def __build_patch_embed__(
         self,
@@ -237,11 +272,15 @@ class Aggregator(nn.Module):
         # update P because we added special tokens
         _, P, C = tokens.shape
 
+        assert H % self.patch_size == 0 and W % self.patch_size == 0, (H, W, self.patch_size)
+        n_h = H // self.patch_size
+        n_w = W // self.patch_size
+
         frame_idx = 0
         global_idx = 0
         output_list = []
         layer_idx = 0
-        
+
         # Convert intermediate_layer_idx to a set for O(1) lookup
         if intermediate_layer_idx is not None:
             required_layers = set(intermediate_layer_idx)
@@ -256,7 +295,7 @@ class Aggregator(nn.Module):
                     )
                 elif attn_type == "global":
                     tokens, global_idx, global_intermediates = self._process_global_attention(
-                        tokens, B, S, P, C, global_idx, pos=pos
+                        tokens, B, S, P, C, global_idx, pos=pos, n_h=n_h, n_w=n_w,
                     )
                 else:
                     raise ValueError(f"Unknown attention type: {attn_type}")
@@ -310,29 +349,37 @@ class Aggregator(nn.Module):
 
         return tokens, frame_idx, intermediates
 
-    def _process_global_attention(self, tokens, B, S, P, C, global_idx, pos=None):
-        """
-        Process global attention blocks. We keep tokens in shape (B, S*P, C).
-        """
-        if tokens.shape != (B, S * P, C):
-            tokens = tokens.view(B, S, P, C).view(B, S * P, C)
-
-        if pos is not None and pos.shape != (B, S * P, 2):
-            pos = pos.view(B, S, P, 2).view(B, S * P, 2)
-
+    def _process_global_attention(self, tokens, B, S, P, C, global_idx, pos=None, n_h=None, n_w=None):
+        """AVGGT global attention: G2F (idx<T_EARLY) + SGA-base (else)."""
         intermediates = []
-        
+
         # by default, self.aa_block_size=1, which processes one block at a time
         for _ in range(self.aa_block_size):
+            is_g2f = global_idx < AVGGT_T_EARLY
+            tgt_tokens = (B * S, P, C) if is_g2f else (B, S * P, C)
+            tgt_pos = (B * S, P, 2) if is_g2f else (B, S * P, 2)
+            if tokens.shape != tgt_tokens:
+                tokens = tokens.view(B, S, P, C).view(*tgt_tokens)
+            if pos is not None and pos.shape != tgt_pos:
+                pos = pos.view(B, S, P, 2).view(*tgt_pos)
+
+            if is_g2f or AVGGT_SGA_FACTOR == 1:
+                keep_indices = None
+            else:
+                cache_key = (S, n_h, n_w, str(tokens.device))
+                if cache_key not in self._avggt_sga_keep_cache:
+                    self._avggt_sga_keep_cache[cache_key] = _avggt_build_keep_indices(
+                        S, n_h, n_w, self.patch_start_idx, tokens.device,
+                    )
+                keep_indices = self._avggt_sga_keep_cache[cache_key]
+
+            block = self.global_blocks[global_idx]
             if self.use_checkpoint:
                 tokens = torch.utils.checkpoint.checkpoint(
-                    self.global_blocks[global_idx],
-                    tokens,
-                    pos,
-                    use_reentrant=False,
+                    block, tokens, pos, keep_indices, use_reentrant=False,
                 )
             else:
-                tokens = self.global_blocks[global_idx](tokens, pos=pos)
+                tokens = block(tokens, pos=pos, keep_indices=keep_indices)
             global_idx += 1
             intermediates.append(tokens.view(B, S, P, C))
 
