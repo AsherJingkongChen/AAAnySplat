@@ -54,7 +54,7 @@ class DecoderSplattingCUDA(Decoder[DecoderSplattingCUDACfg]):
         B, V, _, _  = intrinsics.shape
         H, W = image_shape
         rendered_imgs, rendered_depths, rendered_alphas = [], [], []
-        xyzs, opacitys, rotations, scales, features = gaussians.means, gaussians.opacities, gaussians.rotations, gaussians.scales, gaussians.harmonics.permute(0, 1, 3, 2).contiguous()
+        xyzs, opacitys, rotations, scales, features = gaussians.means, gaussians.opacities, gaussians.rotations, gaussians.scales, gaussians.harmonics
         covariances = gaussians.covariances
         for i in range(B):
             xyz_i = xyzs[i].float()

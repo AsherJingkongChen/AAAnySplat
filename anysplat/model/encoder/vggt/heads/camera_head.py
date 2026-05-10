@@ -140,22 +140,23 @@ class CameraHead(nn.Module):
                 use_reentrant=False,
             )
 
-            # Compute the delta update for the pose encoding.
-            pred_pose_enc_delta = self.pose_branch(self.trunk_norm(pose_tokens_modulated))
+            with torch.amp.autocast("cuda", enabled=False):
+                # Compute the delta update for the pose encoding.
+                pred_pose_enc_delta = self.pose_branch(self.trunk_norm(pose_tokens_modulated.float()))
 
-            if pred_pose_enc is None:
-                pred_pose_enc = pred_pose_enc_delta
-            else:
-                pred_pose_enc = pred_pose_enc + pred_pose_enc_delta
+                if pred_pose_enc is None:
+                    pred_pose_enc = pred_pose_enc_delta
+                else:
+                    pred_pose_enc = pred_pose_enc + pred_pose_enc_delta
 
-            # Apply final activation functions for translation, quaternion, and field-of-view.
-            activated_pose = activate_pose(
-                pred_pose_enc,
-                trans_act=self.trans_act,
-                quat_act=self.quat_act,
-                fl_act=self.fl_act,
-            )
-            pred_pose_enc_list.append(activated_pose)
+                # Apply final activation functions for translation, quaternion, and field-of-view.
+                activated_pose = activate_pose(
+                    pred_pose_enc,
+                    trans_act=self.trans_act,
+                    quat_act=self.quat_act,
+                    fl_act=self.fl_act,
+                )
+                pred_pose_enc_list.append(activated_pose)
 
         return pred_pose_enc_list
 

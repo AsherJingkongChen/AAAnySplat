@@ -189,8 +189,8 @@ class CorrBlock:
         volume, sample it immediately, then discard it. This saves GPU memory.
 
         Args:
-          targets: Tensor (B, S, N, C) — features for the current targets.
-          coords: Tensor (B, S, N, 2) — coordinates at full resolution.
+          targets: Tensor (B, S, N, C) - features for the current targets.
+          coords: Tensor (B, S, N, 2) - coordinates at full resolution.
 
         Returns:
           Tensor (B, S, N, L) where L = num_levels * (2*radius+1)**2 (concatenated sampled correlations)

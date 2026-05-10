@@ -406,47 +406,78 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
                 intermediate_layer_idx=self.cfg.intermediate_layer_idx,
             )
 
-        with torch.amp.autocast("cuda", enabled=False):
-            pred_pose_enc_list = self.camera_head(aggregated_tokens_list)
-            last_pred_pose_enc = pred_pose_enc_list[-1]
-            extrinsic, intrinsic = pose_encoding_to_extri_intri(
-                last_pred_pose_enc, image.shape[-2:]
-            )  # only for debug
-
-            if self.cfg.pred_head_type == "point":
-                pts_all, pts_conf = self.point_head(
-                    aggregated_tokens_list,
-                    images=image,
-                    patch_start_idx=patch_start_idx,
-                )
-            elif self.cfg.pred_head_type == "depth":
-                depth_map, depth_conf = self.depth_head(
-                    aggregated_tokens_list,
-                    images=image,
-                    patch_start_idx=patch_start_idx,
-                )
-                pts_all = batchify_unproject_depth_map_to_point_map(
-                    depth_map, extrinsic, intrinsic
-                )
-            else:
-                raise ValueError(f"Invalid pred_head_type: {self.cfg.pred_head_type}")
-
-            if self.cfg.render_conf:
-                conf_valid = torch.quantile(
-                    depth_conf.flatten(0, 1), self.cfg.conf_threshold
-                )
-                conf_valid_mask = depth_conf > conf_valid
-            else:
-                conf_valid_mask = torch.ones_like(depth_conf, dtype=torch.bool)
-
-        # dpt style gs_head input format
-        out = self.gaussian_param_head(
-            aggregated_tokens_list,
-            pts_all.flatten(0, 1).permute(0, 3, 1, 2),
-            image,
-            patch_start_idx=patch_start_idx,
-            image_size=(h, w),
+        pred_pose_enc_list = self.camera_head(aggregated_tokens_list)
+        last_pred_pose_enc = pred_pose_enc_list[-1]
+        extrinsic, intrinsic = pose_encoding_to_extri_intri(
+            last_pred_pose_enc, image.shape[-2:]
         )
+
+        if self.cfg.pred_head_type == "point":
+            pts_all, pts_conf = self.point_head(
+                aggregated_tokens_list,
+                images=image,
+                patch_start_idx=patch_start_idx,
+            )
+        elif self.cfg.pred_head_type == "depth":
+            depth_map, depth_conf = self.depth_head(
+                aggregated_tokens_list,
+                images=image,
+                patch_start_idx=patch_start_idx,
+            )
+            with torch.amp.autocast("cuda", enabled=False):
+                pts_all = batchify_unproject_depth_map_to_point_map(
+                    depth_map.float(), extrinsic.float(), intrinsic.float()
+                )
+        else:
+            raise ValueError(f"Invalid pred_head_type: {self.cfg.pred_head_type}")
+
+        if self.cfg.voxelize:
+            conf_valid_mask = None
+        elif self.cfg.render_conf:
+            conf_valid = torch.quantile(
+                depth_conf.flatten(0, 1), self.cfg.conf_threshold
+            )
+            conf_valid_mask = depth_conf > conf_valid
+        else:
+            conf_valid_mask = torch.ones_like(depth_conf, dtype=torch.bool)
+
+        torch.cuda.empty_cache()
+
+        chunk_size = 8
+        neural_pts_per_b = [[] for _ in range(b)]
+        neural_feats_per_b = [[] for _ in range(b)]
+
+        for cs in range(0, v, chunk_size):
+            ce = min(cs + chunk_size, v)
+            out_chunk = self.gaussian_param_head._forward_impl(
+                aggregated_tokens_list,
+                image,
+                patch_start_idx,
+                cs,
+                ce,
+            )  # (B, ce-cs, 84, H, W)
+            anchor_chunk = out_chunk[:, :, : self.raw_gs_dim]
+            conf_chunk = out_chunk[:, :, self.raw_gs_dim]
+            pts_chunk = pts_all[:, cs:ce]
+
+            if self.cfg.voxelize:
+                for b_i in range(b):
+                    nt_pts, nt_feats = self.voxelizaton_with_fusion(
+                        anchor_chunk[b_i],
+                        pts_chunk[b_i].permute(0, 3, 1, 2).contiguous(),
+                        self.voxel_size,
+                        conf=conf_chunk[b_i],
+                    )
+                    neural_pts_per_b[b_i].append(nt_pts)
+                    neural_feats_per_b[b_i].append(nt_feats)
+            else:
+                for b_i in range(b):
+                    neural_feats_per_b[b_i].append(
+                        anchor_chunk[b_i].permute(0, 2, 3, 1)[conf_valid_mask[b_i, cs:ce]]
+                    )
+                    neural_pts_per_b[b_i].append(pts_chunk[b_i][conf_valid_mask[b_i, cs:ce]])
+
+            del out_chunk, anchor_chunk, conf_chunk, pts_chunk
 
         del aggregated_tokens_list, patch_start_idx
         torch.cuda.empty_cache()
@@ -454,36 +485,22 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
         pts_flat = pts_all.flatten(2, 3)
         scene_scale = pts_flat.norm(dim=-1).mean().clip(min=1e-8)
 
-        anchor_feats, conf = out[:, :, : self.raw_gs_dim], out[:, :, self.raw_gs_dim]
-
-        neural_feats_list, neural_pts_list = [], []
-        if self.cfg.voxelize:
-            for b_i in range(b):
-                neural_pts, neural_feats = self.voxelizaton_with_fusion(
-                    anchor_feats[b_i],
-                    pts_all[b_i].permute(0, 3, 1, 2).contiguous(),
-                    self.voxel_size,
-                    conf=conf[b_i],
-                )
-                neural_feats_list.append(neural_feats)
-                neural_pts_list.append(neural_pts)
-        else:
-            for b_i in range(b):
-                neural_feats_list.append(
-                    anchor_feats[b_i].permute(0, 2, 3, 1)[conf_valid_mask[b_i]]
-                )
-                neural_pts_list.append(pts_all[b_i][conf_valid_mask[b_i]])
+        neural_pts_list = [torch.cat(plist, dim=0) for plist in neural_pts_per_b]
+        neural_feats_list = [torch.cat(flist, dim=0) for flist in neural_feats_per_b]
 
         valid_count = [p.shape[0] for p in neural_pts_list]
 
-        max_voxels = max(f.shape[0] for f in neural_feats_list)
-        neural_feats = self.pad_tensor_list(
-            neural_feats_list, (max_voxels,), value=-1e10
-        )
-
-        neural_pts = self.pad_tensor_list(
-            neural_pts_list, (max_voxels,), -1e4
-        )  # -1 == invalid voxel
+        if b == 1:
+            neural_feats = neural_feats_list[0].unsqueeze(0)
+            neural_pts = neural_pts_list[0].unsqueeze(0)
+        else:
+            max_voxels = max(f.shape[0] for f in neural_feats_list)
+            neural_feats = self.pad_tensor_list(
+                neural_feats_list, (max_voxels,), value=-1e10
+            )
+            neural_pts = self.pad_tensor_list(
+                neural_pts_list, (max_voxels,), -1e4
+            )  # -1 == invalid voxel
 
         depths = neural_pts[..., -1].unsqueeze(-1)
         densities = neural_feats[..., 0].sigmoid()

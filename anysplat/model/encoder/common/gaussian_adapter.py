@@ -130,14 +130,12 @@ class UnifiedGaussianAdapter(GaussianAdapter):
         # Normalize the quaternion features to yield a valid quaternion.
         rotations = rotations / (rotations.norm(dim=-1, keepdim=True) + eps)
         
-        sh = rearrange(sh, "... (xyz d_sh) -> ... xyz d_sh", xyz=3)
-        sh = sh.broadcast_to((*opacities.shape, 3, self.d_sh)) * self.sh_mask
-        # print(scales.max())
+        sh = rearrange(sh, "... (xyz d_sh) -> ... d_sh xyz", xyz=3)
+        sh = sh.broadcast_to((*opacities.shape, self.d_sh, 3)) * self.sh_mask[..., None]
         covariances = build_covariance(scales, rotations)
-        
+
         return Gaussians(
             means=means.float(),
-            # levels=levels.int(),
             covariances=covariances.float(),
             harmonics=sh.float(),
             opacities=opacities.float(),

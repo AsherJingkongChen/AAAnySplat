@@ -131,7 +131,8 @@ class VGGT_DPT_GS_Head(DPTHead):
         out = self.scratch_forward(out)
         direct_img_feat = self.input_merger(imgs.flatten(0,1))
         out = F.interpolate(out, size=(H, W), mode='bilinear', align_corners=True)
-        out = out + direct_img_feat
+        out.add_(direct_img_feat)
+        del direct_img_feat
 
         if self.pos_embed:
             out = self._apply_pos_embed(out, W, H)
