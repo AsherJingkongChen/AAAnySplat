@@ -55,11 +55,6 @@ inf = float("inf")
 # eps(r) = voxel_size * (1 + FAD_KAPPA * r / r_median); clamped at 4*r_median.
 FAD_KAPPA = 0.5
 
-# Opacity-Guided Pruning. Post-aggregation threshold on sigmoid(density_logit).
-# Equivalent to opacity threshold at HF inference (opacity_mapping reduces to identity).
-# Empirical CDF at S=32 ccdc33dc2a: tau=0.03 drops 13.9 percent of voxels.
-OGP_TAU = 0.03
-
 # Frames per F_G chunk. Lower keeps the dense (chunk_size, 128, H, W) transient small.
 FG_CHUNK_SIZE = 4
 
@@ -485,10 +480,6 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
                         conf=conf_chunk[b_i],
                     )
                     nt_feats = self.gaussian_param_head.project_anchor(nt_feats_128)
-                    # Opacity-Guided Pruning at threshold OGP_TAU.
-                    opa_keep = nt_feats[..., 0].sigmoid() > OGP_TAU
-                    nt_pts = nt_pts[opa_keep]
-                    nt_feats = nt_feats[opa_keep]
                     neural_pts_per_b[b_i].append(nt_pts)
                     neural_feats_per_b[b_i].append(nt_feats)
             else:
