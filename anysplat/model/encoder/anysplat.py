@@ -457,34 +457,33 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
         torch.cuda.empty_cache()
 
-        # Fused Voxel Projection. F_G returns 128-ch dense post-Conv3x3+ReLU; the
-        # head's compute_conf_dense + project_anchor own the Conv1x1 split. Math identity
-        # with dense Conv1x1+voxelize since per-voxel softmax weights sum to 1.
+        # FVP stripped. Apply full output_conv2 (84-ch dense) per chunk; voxelize
+        # 83-ch anchor with channel-83 conf as softmax weight (paper-style).
         chunk_size = FG_CHUNK_SIZE
         neural_pts_per_b = [[] for _ in range(b)]
         neural_feats_per_b = [[] for _ in range(b)]
 
         for cs in range(0, v, chunk_size):
             ce = min(cs + chunk_size, v)
-            feat_chunk = self.gaussian_param_head._forward_impl(
+            out_chunk = self.gaussian_param_head._forward_impl(
                 aggregated_tokens_list,
                 image,
                 patch_start_idx,
                 cs,
                 ce,
             )
-            conf_chunk = self.gaussian_param_head.compute_conf_dense(feat_chunk)
+            anchor_chunk = out_chunk[:, :, : self.raw_gs_dim]
+            conf_chunk = out_chunk[:, :, self.raw_gs_dim]
             pts_chunk = pts_all[:, cs:ce]
 
             if self.cfg.voxelize:
                 for b_i in range(b):
-                    nt_pts, nt_feats_128 = self.voxelizaton_with_fusion(
-                        feat_chunk[b_i],
+                    nt_pts, nt_feats = self.voxelizaton_with_fusion(
+                        anchor_chunk[b_i],
                         pts_chunk[b_i].permute(0, 3, 1, 2).contiguous(),
                         self.voxel_size,
                         conf=conf_chunk[b_i],
                     )
-                    nt_feats = self.gaussian_param_head.project_anchor(nt_feats_128)
                     # Opacity-Guided Pruning at threshold OGP_TAU.
                     opa_keep = nt_feats[..., 0].sigmoid() > OGP_TAU
                     nt_pts = nt_pts[opa_keep]
@@ -492,15 +491,13 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
                     neural_pts_per_b[b_i].append(nt_pts)
                     neural_feats_per_b[b_i].append(nt_feats)
             else:
-                anchor_chunk_dense = self.gaussian_param_head.scratch.output_conv2[2](feat_chunk.flatten(0, 1))[:, : self.raw_gs_dim].view(b, ce - cs, self.raw_gs_dim, h, w)
                 for b_i in range(b):
                     neural_feats_per_b[b_i].append(
-                        anchor_chunk_dense[b_i].permute(0, 2, 3, 1)[conf_valid_mask[b_i, cs:ce]]
+                        anchor_chunk[b_i].permute(0, 2, 3, 1)[conf_valid_mask[b_i, cs:ce]]
                     )
                     neural_pts_per_b[b_i].append(pts_chunk[b_i][conf_valid_mask[b_i, cs:ce]])
-                del anchor_chunk_dense
 
-            del feat_chunk, conf_chunk, pts_chunk
+            del out_chunk, anchor_chunk, conf_chunk, pts_chunk
             torch.cuda.empty_cache()
 
         del aggregated_tokens_list, patch_start_idx

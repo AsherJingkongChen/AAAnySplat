@@ -62,34 +62,6 @@ class VGGT_DPT_GS_Head(DPTHead):
                 nn.ReLU(inplace=True),
                 nn.Conv2d(head_features_2, output_dim, kernel_size=1, stride=1, padding=0),
             )
-
-    def compute_conf_dense(self, feat_chunk: torch.Tensor) -> torch.Tensor:
-        # FVP step 1: apply only the conf-row of output_conv2[2] (Conv1x1) on dense
-        # 128-ch feature. Returns per-pixel conf logit used as voxelize softmax weight.
-        # feat_chunk: (B, S_chunk, 128, H, W) -> (B, S_chunk, H, W).
-        conv = self.scratch.output_conv2[2]
-        out_dim = conv.out_channels
-        B, S = feat_chunk.shape[:2]
-        H, W = feat_chunk.shape[-2:]
-        return F.conv2d(
-            feat_chunk.flatten(0, 1),
-            conv.weight[out_dim - 1 : out_dim],
-            conv.bias[out_dim - 1 : out_dim],
-        ).view(B, S, H, W)
-
-    def project_anchor(self, voxel_feats_128: torch.Tensor) -> torch.Tensor:
-        # FVP step 2: apply the anchor-rows (output_dim - 1 channels) of Conv1x1 as
-        # nn.Linear per voxel. Math identity with dense Conv1x1+voxelize since softmax
-        # weights sum to 1 per voxel. fp32 to absorb bf16 input quantization.
-        # voxel_feats_128: (V, 128) -> (V, output_dim - 1).
-        conv = self.scratch.output_conv2[2]
-        out_dim = conv.out_channels
-        in_dim = conv.in_channels
-        return F.linear(
-            voxel_feats_128.float(),
-            conv.weight[: out_dim - 1].view(out_dim - 1, in_dim).float(),
-            conv.bias[: out_dim - 1].float(),
-        )
         
     def forward(self, encoder_tokens: List[torch.Tensor], depths, imgs, patch_start_idx: int = 5, image_size=None, conf=None, frames_chunk_size: int = 8):
         # H, W = input_info['image_size']
@@ -162,8 +134,7 @@ class VGGT_DPT_GS_Head(DPTHead):
         if self.pos_embed:
             out = self._apply_pos_embed(out, W, H)
 
-        out = self.scratch.output_conv2[0](out)
-        out = self.scratch.output_conv2[1](out)
+        out = self.scratch.output_conv2(out)
         out = out.view(B, S, *out.shape[1:])
         return out
 
