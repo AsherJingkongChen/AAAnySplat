@@ -51,10 +51,6 @@ from anysplat.model.encoder.vggt.models.vggt import VGGT
 
 inf = float("inf")
 
-# Frustum-Adaptive Discretization. Voxel edge widens with world-frame radius.
-# eps(r) = voxel_size * (1 + FAD_KAPPA * r / r_median); clamped at 4*r_median.
-FAD_KAPPA = 0.5
-
 # Opacity-Guided Pruning. Post-aggregation threshold on sigmoid(density_logit).
 # Equivalent to opacity threshold at HF inference (opacity_mapping reduces to identity).
 # Empirical CDF at S=32 ccdc33dc2a: tau=0.03 drops 13.9 percent of voxels.
@@ -302,18 +298,13 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
         return torch.stack(padded)
 
     def voxelizaton_with_fusion(self, img_feat, pts3d, voxel_size, conf=None):
-        # AnySplat paper Eq 5/6/7 with FAD on bucket assignment.
+        # AnySplat paper Eq 5/6/7 with constant epsilon (FAD stripped).
         # img_feat (V, C, H, W). pts3d (V, 3, H, W). conf (V, H, W).
-        # Bucket eps_per_pt = voxel_size * (1 + FAD_KAPPA * r/r_median), clamped at
-        # 4*r_median. Isotropic since elongated voxels break gsplat covariance composite.
         # Softmax aggregation in fp32 to absorb bf16 quantization on conf.
         V, C, H, W = img_feat.shape
         pts3d_flatten = pts3d.permute(0, 2, 3, 1).flatten(0, 2).float()
 
-        r_per_pt = pts3d_flatten.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-        r_ref = r_per_pt.median()
-        eps_per_pt = voxel_size * (1.0 + FAD_KAPPA * (r_per_pt / r_ref).clamp(max=4.0))
-        voxel_indices = (pts3d_flatten / eps_per_pt).round().int()
+        voxel_indices = (pts3d_flatten / voxel_size).round().int()
         _, inverse_indices, _ = torch.unique(
             voxel_indices, dim=0, return_inverse=True, return_counts=True
         )
