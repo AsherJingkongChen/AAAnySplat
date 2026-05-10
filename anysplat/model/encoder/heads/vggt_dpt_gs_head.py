@@ -62,6 +62,34 @@ class VGGT_DPT_GS_Head(DPTHead):
                 nn.ReLU(inplace=True),
                 nn.Conv2d(head_features_2, output_dim, kernel_size=1, stride=1, padding=0),
             )
+
+    def compute_conf_dense(self, feat_chunk: torch.Tensor) -> torch.Tensor:
+        # FVP step 1: apply only the conf-row of output_conv2[2] (Conv1x1) on dense
+        # 128-ch feature. Returns per-pixel conf logit used as voxelize softmax weight.
+        # feat_chunk: (B, S_chunk, 128, H, W) -> (B, S_chunk, H, W).
+        conv = self.scratch.output_conv2[2]
+        out_dim = conv.out_channels
+        B, S = feat_chunk.shape[:2]
+        H, W = feat_chunk.shape[-2:]
+        return F.conv2d(
+            feat_chunk.flatten(0, 1),
+            conv.weight[out_dim - 1 : out_dim],
+            conv.bias[out_dim - 1 : out_dim],
+        ).view(B, S, H, W)
+
+    def project_anchor(self, voxel_feats_128: torch.Tensor) -> torch.Tensor:
+        # FVP step 2: apply the anchor-rows (output_dim - 1 channels) of Conv1x1 as
+        # nn.Linear per voxel. Math identity with dense Conv1x1+voxelize since softmax
+        # weights sum to 1 per voxel. fp32 to absorb bf16 input quantization.
+        # voxel_feats_128: (V, 128) -> (V, output_dim - 1).
+        conv = self.scratch.output_conv2[2]
+        out_dim = conv.out_channels
+        in_dim = conv.in_channels
+        return F.linear(
+            voxel_feats_128.float(),
+            conv.weight[: out_dim - 1].view(out_dim - 1, in_dim).float(),
+            conv.bias[: out_dim - 1].float(),
+        )
         
     def forward(self, encoder_tokens: List[torch.Tensor], depths, imgs, patch_start_idx: int = 5, image_size=None, conf=None, frames_chunk_size: int = 8):
         # H, W = input_info['image_size']
@@ -91,7 +119,7 @@ class VGGT_DPT_GS_Head(DPTHead):
         return torch.cat(all_preds, dim=1)
     
     def _forward_impl(self, encoder_tokens: List[torch.Tensor], imgs, patch_start_idx: int = 5, frames_start_idx: int = None, frames_end_idx: int = None):
-        
+
         if frames_start_idx is not None and frames_end_idx is not None:
             imgs = imgs[:, frames_start_idx:frames_end_idx]
 
@@ -102,32 +130,29 @@ class VGGT_DPT_GS_Head(DPTHead):
         out = []
         dpt_idx = 0
         for layer_idx in self.intermediate_layer_idx:
-            # x = encoder_tokens[layer_idx][:, :, patch_start_idx:]
             if len(encoder_tokens) > 10:
                 x = encoder_tokens[layer_idx][:, :, patch_start_idx:]
             else:
                 list_idx = self.intermediate_layer_idx.index(layer_idx)
                 x = encoder_tokens[list_idx][:, :, patch_start_idx:]
-            
-            # Select frames if processing a chunk
+
             if frames_start_idx is not None and frames_end_idx is not None:
                 x = x[:, frames_start_idx:frames_end_idx].contiguous()
-            
+
             x = x.view(B * S, -1, x.shape[-1])
 
             x = self.norm(x)
-            
+
             x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w))
 
             x = self.projects[dpt_idx](x)
             if self.pos_embed:
                 x = self._apply_pos_embed(x, W, H)
             x = self.resize_layers[dpt_idx](x)
-            
+
             out.append(x)
             dpt_idx += 1
 
-        # Fuse features from multiple layers.
         out = self.scratch_forward(out)
         direct_img_feat = self.input_merger(imgs.flatten(0,1))
         out = F.interpolate(out, size=(H, W), mode='bilinear', align_corners=True)
@@ -137,7 +162,8 @@ class VGGT_DPT_GS_Head(DPTHead):
         if self.pos_embed:
             out = self._apply_pos_embed(out, W, H)
 
-        out = self.scratch.output_conv2(out)
+        out = self.scratch.output_conv2[0](out)
+        out = self.scratch.output_conv2[1](out)
         out = out.view(B, S, *out.shape[1:])
         return out
 

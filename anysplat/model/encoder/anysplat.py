@@ -51,6 +51,18 @@ from anysplat.model.encoder.vggt.models.vggt import VGGT
 
 inf = float("inf")
 
+# Frustum-Adaptive Discretization. Voxel edge widens with world-frame radius.
+# eps(r) = voxel_size * (1 + FAD_KAPPA * r / r_median); clamped at 4*r_median.
+FAD_KAPPA = 0.5
+
+# Opacity-Guided Pruning. Post-aggregation threshold on sigmoid(density_logit).
+# Equivalent to opacity threshold at HF inference (opacity_mapping reduces to identity).
+# Empirical CDF at S=32 ccdc33dc2a: tau=0.03 drops 13.9 percent of voxels.
+OGP_TAU = 0.03
+
+# Frames per F_G chunk. Lower keeps the dense (chunk_size, 128, H, W) transient small.
+FG_CHUNK_SIZE = 4
+
 
 @dataclass
 class OpacityMappingCfg:
@@ -136,11 +148,15 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
         self.distill = cfg.distill
         self.pred_pose = cfg.pred_pose
 
-        self.camera_head = model_full.camera_head
+        self.camera_head = model_full.camera_head.to(torch.bfloat16)
+        self.camera_head.trunk_norm.to(torch.float32)
+        self.camera_head.pose_branch.to(torch.float32)
         if self.cfg.pred_head_type == "depth":
-            self.depth_head = model_full.depth_head
+            self.depth_head = model_full.depth_head.to(torch.bfloat16)
+            self.depth_head.scratch.output_conv2.to(torch.float32)
         else:
-            self.point_head = model_full.point_head
+            self.point_head = model_full.point_head.to(torch.bfloat16)
+            self.point_head.scratch.output_conv2.to(torch.float32)
 
         if self.distill:
             self.distill_aggregator = copy.deepcopy(self.aggregator)
@@ -210,7 +226,7 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
             activation="norm_exp",
             conf_activation="expp1",
             features=head_params.feature_dim,
-        )
+        ).to(torch.bfloat16)
 
     def map_pdf_to_opacity(
         self,
@@ -286,31 +302,30 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
         return torch.stack(padded)
 
     def voxelizaton_with_fusion(self, img_feat, pts3d, voxel_size, conf=None):
-        # img_feat: B*V, C, H, W
-        # pts3d: B*V, 3, H, W
+        # AnySplat paper Eq 5/6/7 with FAD on bucket assignment.
+        # img_feat (V, C, H, W). pts3d (V, 3, H, W). conf (V, H, W).
+        # Bucket eps_per_pt = voxel_size * (1 + FAD_KAPPA * r/r_median), clamped at
+        # 4*r_median. Isotropic since elongated voxels break gsplat covariance composite.
+        # Softmax aggregation in fp32 to absorb bf16 quantization on conf.
         V, C, H, W = img_feat.shape
-        pts3d_flatten = pts3d.permute(0, 2, 3, 1).flatten(0, 2)
+        pts3d_flatten = pts3d.permute(0, 2, 3, 1).flatten(0, 2).float()
 
-        voxel_indices = (pts3d_flatten / voxel_size).round().int()  # [B*V*N, 3]
-        unique_voxels, inverse_indices, counts = torch.unique(
+        r_per_pt = pts3d_flatten.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        r_ref = r_per_pt.median()
+        eps_per_pt = voxel_size * (1.0 + FAD_KAPPA * (r_per_pt / r_ref).clamp(max=4.0))
+        voxel_indices = (pts3d_flatten / eps_per_pt).round().int()
+        _, inverse_indices, _ = torch.unique(
             voxel_indices, dim=0, return_inverse=True, return_counts=True
         )
 
-        # Flatten confidence scores and features
-        conf_flat = conf.flatten()  # [B*V*N]
-        anchor_feats_flat = img_feat.permute(0, 2, 3, 1).flatten(0, 2)  # [B*V*N, ...]
+        conf_flat = conf.flatten().float()
+        anchor_feats_flat = img_feat.permute(0, 2, 3, 1).flatten(0, 2)
 
-        # Compute softmax weights per voxel
         conf_voxel_max, _ = scatter_max(conf_flat, inverse_indices, dim=0)
         conf_exp = torch.exp(conf_flat - conf_voxel_max[inverse_indices])
-        voxel_weights = scatter_add(
-            conf_exp, inverse_indices, dim=0
-        )  # [num_unique_voxels]
-        weights = (conf_exp / (voxel_weights[inverse_indices] + 1e-6)).unsqueeze(
-            -1
-        )  # [B*V*N, 1]
+        voxel_weights = scatter_add(conf_exp, inverse_indices, dim=0)
+        weights = (conf_exp / (voxel_weights[inverse_indices] + 1e-6)).unsqueeze(-1)
 
-        # Compute weighted average of positions and features
         weighted_pts = pts3d_flatten * weights
         weighted_feats = anchor_feats_flat.squeeze(1) * weights
 
@@ -400,11 +415,10 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
                 del distill_depth_map, distill_depth_conf
                 torch.cuda.empty_cache()
 
-        with torch.amp.autocast("cuda", enabled=True, dtype=torch.bfloat16):
-            aggregated_tokens_list, patch_start_idx = self.aggregator(
-                image.to(torch.bfloat16),
-                intermediate_layer_idx=self.cfg.intermediate_layer_idx,
-            )
+        aggregated_tokens_list, patch_start_idx = self.aggregator(
+            image.to(torch.bfloat16),
+            intermediate_layer_idx=self.cfg.intermediate_layer_idx,
+        )
 
         pred_pose_enc_list = self.camera_head(aggregated_tokens_list)
         last_pred_pose_enc = pred_pose_enc_list[-1]
@@ -443,41 +457,51 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
         torch.cuda.empty_cache()
 
-        chunk_size = 8
+        # Fused Voxel Projection. F_G returns 128-ch dense post-Conv3x3+ReLU; the
+        # head's compute_conf_dense + project_anchor own the Conv1x1 split. Math identity
+        # with dense Conv1x1+voxelize since per-voxel softmax weights sum to 1.
+        chunk_size = FG_CHUNK_SIZE
         neural_pts_per_b = [[] for _ in range(b)]
         neural_feats_per_b = [[] for _ in range(b)]
 
         for cs in range(0, v, chunk_size):
             ce = min(cs + chunk_size, v)
-            out_chunk = self.gaussian_param_head._forward_impl(
+            feat_chunk = self.gaussian_param_head._forward_impl(
                 aggregated_tokens_list,
                 image,
                 patch_start_idx,
                 cs,
                 ce,
-            )  # (B, ce-cs, 84, H, W)
-            anchor_chunk = out_chunk[:, :, : self.raw_gs_dim]
-            conf_chunk = out_chunk[:, :, self.raw_gs_dim]
+            )
+            conf_chunk = self.gaussian_param_head.compute_conf_dense(feat_chunk)
             pts_chunk = pts_all[:, cs:ce]
 
             if self.cfg.voxelize:
                 for b_i in range(b):
-                    nt_pts, nt_feats = self.voxelizaton_with_fusion(
-                        anchor_chunk[b_i],
+                    nt_pts, nt_feats_128 = self.voxelizaton_with_fusion(
+                        feat_chunk[b_i],
                         pts_chunk[b_i].permute(0, 3, 1, 2).contiguous(),
                         self.voxel_size,
                         conf=conf_chunk[b_i],
                     )
+                    nt_feats = self.gaussian_param_head.project_anchor(nt_feats_128)
+                    # Opacity-Guided Pruning at threshold OGP_TAU.
+                    opa_keep = nt_feats[..., 0].sigmoid() > OGP_TAU
+                    nt_pts = nt_pts[opa_keep]
+                    nt_feats = nt_feats[opa_keep]
                     neural_pts_per_b[b_i].append(nt_pts)
                     neural_feats_per_b[b_i].append(nt_feats)
             else:
+                anchor_chunk_dense = self.gaussian_param_head.scratch.output_conv2[2](feat_chunk.flatten(0, 1))[:, : self.raw_gs_dim].view(b, ce - cs, self.raw_gs_dim, h, w)
                 for b_i in range(b):
                     neural_feats_per_b[b_i].append(
-                        anchor_chunk[b_i].permute(0, 2, 3, 1)[conf_valid_mask[b_i, cs:ce]]
+                        anchor_chunk_dense[b_i].permute(0, 2, 3, 1)[conf_valid_mask[b_i, cs:ce]]
                     )
                     neural_pts_per_b[b_i].append(pts_chunk[b_i][conf_valid_mask[b_i, cs:ce]])
+                del anchor_chunk_dense
 
-            del out_chunk, anchor_chunk, conf_chunk, pts_chunk
+            del feat_chunk, conf_chunk, pts_chunk
+            torch.cuda.empty_cache()
 
         del aggregated_tokens_list, patch_start_idx
         torch.cuda.empty_cache()
